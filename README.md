@@ -1,86 +1,58 @@
 # teheg
 
-teheg is a Python utility that inspects TOML files for bare key issues and returns a precise exit code.
+Port conflict diagnosis tool: teheg tells you which process holds an address, why your server cannot bind it, and what would free it.
 
-teheg - bare key for TOML files, in Python
+## The message everyone has seen
 
-## More docs
+`EADDRINUSE` says that a port is taken and nothing about by whom. The culprit may be a forgotten development server, a container publishing the same number, a system service that claimed it at boot, or no process at all, only a closed connection still waiting out its timer.
 
-- [Usage](./USAGE.md)
-- [Design](./DESIGN.md)
-
-## Motivation
-
-It is easy to assume this is solved. It is not: inline tables cannot span multiple lines in TOML 1.0, while local date-times carry no offset and are easy to misread as UTC.
-
-## Running it
+## Usage
 
 ```sh
-python -m teheg sample.toml
+teheg 8080
 ```
 
-From code:
-
-```python
-from main import run
-
-code = run(["--fail-fast", "sample.toml"])
-raise SystemExit(code)
+```
+tcp 0.0.0.0:8080   held by node (pid 4411)
+  started   2 h 14 min ago from ~/work/old-dashboard
+  parent    zsh (pid 3920), terminal tab still open
+  free it   kill 4411
 ```
 
-Exit codes: 0 clean, 1 findings, 2 unreadable input.
+With no argument it lists every listening socket with its owner, sorted by port.
 
-## What it catches
+## Cases it distinguishes
 
-- Dotted keys and table headers can define the same table in conflicting ways.
-- Integers are 64-bit, so larger values must be strings.
-- Arrays of tables ([[x]]) and plain arrays look similar but behave differently.
+- **Another process listening.** Shown with its working folder, which usually identifies the project at a glance.
+- **A published container port.** The proxy process is translated into the container name and the command that stops it.
+- **TIME_WAIT remnants.** No owner exists. Your server should set `SO_REUSEADDR`, or you can wait about a minute.
+- **Wildcard against specific address.** Something bound to `127.0.0.1` can block a later bind to `0.0.0.0`.
+- **Privileged range.** Ports under 1024 need extra rights on most systems, which produces a different error that is easy to misread.
+- **Reserved ranges.** Some hosts set aside blocks of ports that no program may take, though nothing appears to listen.
 
-## Getting it
+## Install
 
-```sh
-pip install git+https://github.com/gomyx/teheg
-```
-
-Single file, standard library only. Works on Python 3.10 or newer.
+One C file. `cc -O2 -o teheg teheg.c` on Linux, where it reads `/proc`, or on macOS, where it uses the process information library. Without elevated rights you see only your own processes, and other holders appear as `unknown, try sudo`.
 
 ## Flags
 
-| Option | Effect |
+| Flag | Meaning |
 |---|---|
-| `--silent` | suppress output; rely on the exit code |
-| `--write` | save a repaired copy as <input>.fixed |
-| `--format ndjson` | one JSON object per finding |
+| `--udp` | look at datagram sockets |
+| `--wait 10` | block until the port is free, for up to ten seconds |
+| `--kill` | stop the holder after confirmation |
+| `--suggest` | print the next unused port above the one asked for |
 
-## Known gaps
+`--wait` is useful in restart scripts, replacing the fixed `sleep 3` that is too short on a loaded machine and wasteful otherwise.
 
-Only the common dialects are covered; exotic ones are reported as unknown.
+## Exit status
 
-## Helping out
+0 if the port is free, 1 if something holds it, 2 if the holder could not be determined.
 
-If it mis-reports something, attach the input; that is all I need.
+## Cautions
 
-## Notes on TOML files
+`--kill` sends a polite termination signal and reports if the process ignores it. It never escalates by itself, because a database stopped abruptly may need recovery on its next start. A supervisor can also restart the holder immediately, in which case teheg names the supervisor and you should stop the service through it. Sockets inside another network namespace are invisible unless you run the tool in that namespace.
 
-Inline tables cannot span multiple lines in TOML 1.0. Local date-times carry no offset and are easy to misread as UTC. Dotted keys and table headers can define the same table in conflicting ways. Integers are 64-bit, so larger values must be strings. Arrays of tables ([[x]]) and plain arrays look similar but behave differently. A table cannot be defined twice, even with the same keys.
+## Finding the real parent
 
-## Sample output
-
-```
-teheg [repair] table #1: inline tables cannot span multiple lines in TOML 1.0
-teheg [pass] table #2: local date-times carry no offset and are easy to misread as 
-teheg [note] table #3: dotted keys and table headers can define the same table in c
-teheg [repair] table #4: integers are 64-bit, so larger values must be strings
-```
-
-## Tests
-
-Each rule has a fixture under tests/ and an expected report; the runner diffs them exactly. A fixed bug gets a new fixture.
-
-## Choices made
-
-Findings go to stdout, diagnostics to stderr. Output is ordered and reproducible. Ambiguity is reported, never guessed.
-
-## History
-
-- main: work in progress.
+A process that keeps coming back usually has a manager behind it. teheg walks up the ancestry until it meets a shell, a service manager or a container runtime, and prints the whole line. Editors are a frequent surprise here: a debugging session left open in another window can hold a port for days while every visible terminal looks empty. When the holder was started by a service manager, the suggested command names the service and not the process id.
